@@ -334,6 +334,15 @@ Package *load_local_package(const char *arg);
 int install_dpm_package(const char *deb_path, const Package *expected);
 void remove_dpm_files(const DpmPkgState *state, bool purge);
 
+/* --- RPM 转换与构建 (rpm.c) --- */
+/* 把 .rpm 转换为缓存中的 .deb，返回路径（需 free）；不是 .rpm 或失败返回 NULL */
+char *dpm_maybe_convert_local_rpm(const char *arg);
+/* 把 RPM 文件转换为 .deb */
+int rpm_convert_to_deb(const char *rpm_path, const char *out_deb, bool verbose);
+int cmd_rpm2deb(const char *rpm_path, const char *out_deb);
+/* 从含 DEBIAN/control 的打包目录构建 .deb */
+int cmd_build(const char *dir, const char *out_deb);
+
 /* --- 依赖求解 (solver.c) --- */
 /* 计算安装计划：roots 为根包，返回需要安装的包数组（按安装顺序），应用于系统。
    返回 0 成功，-1 失败。 */

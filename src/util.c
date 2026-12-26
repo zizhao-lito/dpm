@@ -878,6 +878,7 @@ bool dpm_cmd_needs_root(const char *const *args, int argc) {
     /* 只读：查询/检查类 */
     if (!strcmp(cmd, "search") || !strcmp(cmd, "check") ||
         !strcmp(cmd, "check-sources") || !strcmp(cmd, "check-filesystem") ||
+        !strcmp(cmd, "rpm2deb") || !strcmp(cmd, "build") ||
         !strcmp(cmd, "--help") || !strcmp(cmd, "-h"))
         return false;
     /* source list 只读；source add/remove 需要 root */

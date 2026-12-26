@@ -209,13 +209,18 @@ int extract_deb(const char *deb_path, const char *workdir, StrMap *control_field
 /* ============ 判断是否为本地包路径 ============ */
 bool is_local_package(const char *arg) {
     if (!arg || dpm_has_wildcard(arg)) return false;
-    return dpm_file_exists(arg) || dpm_endswith(arg, ".deb") || strchr(arg, '/');
+    return dpm_file_exists(arg) || dpm_endswith(arg, ".deb") || dpm_endswith(arg, ".rpm") || strchr(arg, '/');
 }
 
 Package *load_local_package(const char *arg) {
     if (!is_local_package(arg)) return NULL;
     char *full;
-    if (arg[0] == '/') full = dpm_strdup(arg);
+    /* .rpm 先自包含转换为 .deb，再走统一解析/安装流程 */
+    if (dpm_endswith(arg, ".rpm")) {
+        char *converted = dpm_maybe_convert_local_rpm(arg);
+        if (!converted) return NULL;
+        full = converted;
+    } else if (arg[0] == '/') full = dpm_strdup(arg);
     else {
         char cwd[4096]; getcwd(cwd, sizeof(cwd));
         full = dpm_path_join(cwd, arg);
@@ -244,7 +249,7 @@ Package *load_local_package(const char *arg) {
     Package *p = calloc(1, sizeof(Package));
     p->name = dpm_strdup(name);
     p->version = dpm_strdup(ver);
-    p->filename = dpm_basename(full);
+    p->filename = dpm_basename(dpm_endswith(arg, ".rpm") ? arg : full);
     p->sha256 = dpm_strdup("");
     p->description = dpm_strdup(sm_get(&fields, "Description") ? sm_get(&fields, "Description") : "");
     p->repo_uri = dpm_strdup("");

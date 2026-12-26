@@ -2,7 +2,7 @@
  * gui.c - GTK3 图形界面（dpm 软件商店）
  *
  * Discover 风格：左侧分类导航栏 + 顶部 HeaderBar + 应用卡片网格 +
- * 右侧详情面板 + 底部任务进度；支持安装本地 .deb（按钮/双击打开）。
+ * 右侧详情面板 + 底部任务进度；支持安装本地 .deb/.rpm（按钮/双击打开，RPM 自动转换）。
  * 通过 fork/exec 调用 dpm 自身的 CLI 子命令，解析 "#dpm-progress" 行驱动进度。
  */
 #ifdef WITH_GUI
@@ -463,7 +463,9 @@ static void show_detail_panel(const Package *p, const char *status, gboolean is_
     g_free(dt);
 
     if (p->size > 0) {
-        gchar *sz = g_strdup_printf("大小: %.1f MB", p->size / 1024.0 / 1024.0);
+        gchar *sz = p->size < 1024 * 1024
+            ? g_strdup_printf("大小: %.1f KB", p->size / 1024.0)
+            : g_strdup_printf("大小: %.1f MB", p->size / 1024.0 / 1024.0);
         gtk_label_set_text(GTK_LABEL(g_app.detail_size), sz);
         g_free(sz);
     } else {
@@ -800,12 +802,13 @@ static void on_clear_log(GtkButton *b, gpointer d) {
 /* 安装本地软件包：文件选择器 */
 static void on_install_local(GtkButton *b, gpointer d) {
     (void)b; (void)d;
-    GtkWidget *dialog = gtk_file_chooser_dialog_new("选择本地软件包 (.deb)",
+    GtkWidget *dialog = gtk_file_chooser_dialog_new("选择本地软件包 (.deb / .rpm)",
         GTK_WINDOW(g_app.window), GTK_FILE_CHOOSER_ACTION_OPEN,
         "_取消", GTK_RESPONSE_CANCEL, "_打开", GTK_RESPONSE_ACCEPT, NULL);
     GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "Debian 软件包 (*.deb)");
+    gtk_file_filter_set_name(filter, "软件包 (*.deb *.rpm)");
     gtk_file_filter_add_pattern(filter, "*.deb");
+    gtk_file_filter_add_pattern(filter, "*.rpm");
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
     GtkFileFilter *all = gtk_file_filter_new();
     gtk_file_filter_set_name(all, "所有文件");
@@ -1091,10 +1094,11 @@ static void on_destroy(GtkWidget *w, gpointer d) {
     gtk_main_quit();
 }
 
-/* 从 argv 中找出 .deb 路径（双击打开时由 desktop 传入） */
+/* 从 argv 中找出 .deb/.rpm 路径（双击打开时由 desktop 传入） */
 static char *find_deb_arg(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
-        if (g_str_has_suffix(argv[i], ".deb") && g_file_test(argv[i], G_FILE_TEST_IS_REGULAR))
+        if ((g_str_has_suffix(argv[i], ".deb") || g_str_has_suffix(argv[i], ".rpm")) &&
+            g_file_test(argv[i], G_FILE_TEST_IS_REGULAR))
             return g_strdup(argv[i]);
     }
     return NULL;
@@ -1219,12 +1223,12 @@ int dpm_gui_main(int argc, char **argv) {
 
     gtk_widget_show_all(g_app.window);
     gtk_widget_set_visible(g_app.detail_panel, FALSE);
-    append_log("dpm 软件商店已启动。\n提示：左侧可切换首页推荐 / 分类浏览，点击卡片查看详情，或用顶部「安装本地软件包」安装 .deb。\n");
+    append_log("dpm 软件商店已启动。\n提示：左侧可切换首页推荐 / 分类浏览，点击卡片查看详情，或用顶部「安装本地软件包」安装 .deb / .rpm（RPM 会自动转换为 DEB 后管理）。\n");
     g_app.category = g_strdup("home");
     refresh_packages(NULL);
     refresh_sources();
 
-    /* 双击 .deb 打开：解析路径并在详情面板展示 */
+    /* 双击 .deb/.rpm 打开：解析路径并在详情面板展示 */
     char *deb = find_deb_arg(argc, argv);
     if (deb) {
         open_local_package(deb);

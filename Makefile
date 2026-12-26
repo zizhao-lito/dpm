@@ -17,7 +17,7 @@ GTK_CFLAGS  := $(shell pkg-config --cflags gtk+-3.0 2>/dev/null)
 GTK_LIBS    := $(shell pkg-config --libs gtk+-3.0 2>/dev/null)
 
 COMMON_SRC := src/util.c src/http.c src/deps.c src/packages.c src/dpkg.c \
-              src/solver.c src/deb.c src/sources.c src/repo.c src/commands.c src/state.c \
+              src/solver.c src/deb.c src/rpm.c src/sources.c src/repo.c src/commands.c src/state.c \
               src/main.c
 
 ifeq ($(GUI),1)

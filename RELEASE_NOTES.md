@@ -1,3 +1,15 @@
+# dpm v0.4.6 — RPM 转换 / 构建软件包
+
+- **RPM → DEB 转换与管理**（`src/rpm.c`，完全自包含，无 `rpm`/`rpm2cpio`/`cpio`/`ar` 外部命令依赖）：
+  - 自行解析 RPM 二进制 header（lead + signature + main header 的 tag 结构），用 libarchive cpio reader + 全过滤器解包 payload（gzip/xz/zstd/lzma/bzip2 均可）
+  - 元数据映射：Name/Version(+Epoch+Release)/Arch（x86_64→amd64、aarch64→arm64、armv7hl→armhf、noarch→all 等）、Summary/Description、Maintainer、License、Homepage；过滤 `/bin/sh`、`libc.so.6`、`rpmlib(...)` 等 RPM 伪依赖并做常见包名映射（glibc→libc6 等）生成 Depends/Provides/Conflicts/Replaces
+  - `dpm rpm2deb FILE.rpm [OUTPUT.deb]`：显式转换，默认输出 `<name>_<version>_<arch>.deb`
+  - `dpm install FILE.rpm`：直接安装 RPM，自动转换为缓存 .deb 后走统一依赖求解与 dpm 自管安装流程；转换结果按 SHA256 缓存于 `/var/cache/dpm/rpm`
+  - GUI：「安装本地软件包」支持 `.deb` 与 `.rpm`，双击 `.rpm` 自动转换并在详情面板预览；桌面 MIME 关联加入 `application/x-rpm`
+- **构建软件包**（`dpm build DIR [OUTPUT.deb]`）：从含 `DEBIAN/control` 的打包目录构建标准 `.deb`（libarchive 写 `control.tar.xz` + `data.tar.xz`，手写 ar 容器），自动打包 `DEBIAN/` 下的维护脚本/conffiles，跳过 `DEBIAN` 元数据目录
+- **修复/改进**：修复签名与 main header 对齐偏移导致 payload 解包失败；包大小详情在 <1MB 时改显示 KB；GUI 详情面板兼容 RPM 转换包
+- 验证：真实 RockyLinux 9 RPM（x86_64 zstd、noarch zstd）转换通过 `dpkg-deb --info/--contents` 校验，符号链接/权限/文件完整；`dpm install file.rpm` 端到端安装与卸载验证；`dpm build` 构建结果经 `dpkg-deb` 校验；异常输入（损坏/空文件/缺 control/非法包名）均正确报错；ASAN/UBSAN 无内存问题；单测 29/29 通过，CLI/GUI 编译通过，xvfb 实测 GUI 打开 RPM 详情正常
+
 # dpm v0.4.5 — 修复无 xz 命令时索引更新全部失败
 
 - **修复**：v0.4.4 把 deb 解包换成 libarchive 并从依赖里移除 `xz-utils`，但仓库索引解压 `decompress_to_file()`（`repo.c`）仍 fork 外部 `xz -dc`/`gzip -dc` 命令。在缺少这些命令的系统（精简发行版 / 容器 / 新装环境）上，`main/contrib/non-free/.../Packages.xz` 全部报「无法解压包索引!」，最终「N 个索引更新失败」「软件包未在索引中找到」，导致无法安装任何软件

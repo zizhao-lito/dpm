@@ -21,7 +21,9 @@ void print_usage(void) {
            "  dpm source list                 (list repository entries)\n"
            "  dpm source add URI SUITE COMPONENT [...] (add a repository)\n"
            "  dpm source remove URI SUITE [COMPONENT ...]  (remove a repository)\n"
-           "  dpm install PACKAGE|PATTERN|FILE.deb [...]  (install packages)\n"
+           "  dpm install PACKAGE|PATTERN|FILE.deb|FILE.rpm [...]  (install packages)\n"
+           "  dpm rpm2deb FILE.rpm [OUTPUT.deb]     (convert RPM package to DEB)\n"
+           "  dpm build DIR [OUTPUT.deb]            (build DEB from a packaging dir with DEBIAN/control)\n"
            "  dpm fix | -f                    (repair broken dependencies)\n"
            "  dpm reinstall PACKAGE|PATTERN\n"
            "  dpm remove|uninstall PACKAGE [...] [--no-autoremove] [--force]\n"
@@ -219,6 +221,12 @@ int dpm_cli_main(int argc, char **argv) {
     } else if (!strcmp(cmd, "search")) {
         if (ac != 2) { fprintf(stderr, "用法: dpm search TERM\n"); result = 2; }
         else result = cmd_search(args[1]);
+    } else if (!strcmp(cmd, "rpm2deb")) {
+        if (ac < 2 || ac > 3) { fprintf(stderr, "用法: dpm rpm2deb FILE.rpm [OUTPUT.deb]\n"); result = 2; }
+        else result = cmd_rpm2deb(args[1], ac == 3 ? args[2] : NULL);
+    } else if (!strcmp(cmd, "build")) {
+        if (ac < 2 || ac > 3) { fprintf(stderr, "用法: dpm build DIR [OUTPUT.deb]\n"); result = 2; }
+        else result = cmd_build(args[1], ac == 3 ? args[2] : NULL);
     } else {
         print_usage();
         result = 2;
