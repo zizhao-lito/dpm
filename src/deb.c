@@ -60,7 +60,8 @@ static bool copy_exact(FILE *in, FILE *out, long n) {
     return true;
 }
 
-static int extract_ar(const char *deb, const char *workdir, char **control_out, char **data_out) {
+static int extract_ar_ex(const char *deb, const char *workdir, char **control_out,
+                         char **data_out, bool want_data) {
     FILE *in = fopen(deb, "rb");
     if (!in) return -1;
     char magic[8];
@@ -87,7 +88,7 @@ static int extract_ar(const char *deb, const char *workdir, char **control_out, 
         bool is_data = dpm_startswith(name, "data.tar");
         if ((is_control || is_data) && strchr(name, '/')) { free(name); fclose(in); return -1; }
         char *dest = NULL;
-        if (is_control || is_data) {
+        if (is_control || (want_data && is_data)) {
             dest = dpm_path_join(workdir, name);
             FILE *out = fopen(dest, "wb");
             if (!out || !copy_exact(in, out, size)) {
@@ -103,8 +104,20 @@ static int extract_ar(const char *deb, const char *workdir, char **control_out, 
         free(name);
     }
     fclose(in);
-    if (!*control_out || !*data_out) return -1;
+    if (!*control_out || (want_data && !*data_out)) return -1;
     return 0;
+}
+
+static int extract_ar(const char *deb, const char *workdir, char **control_out, char **data_out) {
+    return extract_ar_ex(deb, workdir, control_out, data_out, true);
+}
+
+/* 只提取 control.tar，跳过 data.tar（GUI 预览元数据时避免解包大文件） */
+static int extract_ar_control_only(const char *deb, const char *workdir, char **control_out) {
+    char *data = NULL;
+    int rc = extract_ar_ex(deb, workdir, control_out, &data, false);
+    free(data);
+    return rc;
 }
 
 /* ============ 解压 tar 到目录（libarchive，自包含，无外部命令依赖）============
@@ -206,6 +219,9 @@ int extract_deb(const char *deb_path, const char *workdir, StrMap *control_field
     return 0;
 }
 
+static Package *package_from_control(const StrMap *fields, const char *full,
+                                     const char *arg, off_t size);
+
 /* ============ 判断是否为本地包路径 ============ */
 bool is_local_package(const char *arg) {
     if (!arg || dpm_has_wildcard(arg)) return false;
@@ -233,39 +249,94 @@ Package *load_local_package(const char *arg) {
     if (extract_deb(full, work, &fields, &cdir, &ddir) != 0) {
         sm_free(&fields); dpm_rmtree(work); free(work); free(full); return NULL;
     }
-    const char *name = sm_get(&fields, "Package");
-    const char *ver = sm_get(&fields, "Version");
-    const char *arch = sm_get(&fields, "Architecture");
+    struct stat st; stat(full, &st);
+    Package *p = package_from_control(&fields, full, arg, st.st_size);
+    sm_free(&fields); dpm_rmtree(work); free(work); free(full);
+    free(cdir); free(ddir);
+    return p;
+}
+
+/* 由 control 字段构造 Package，校验名称/架构；调用方负责释放 fields */
+static Package *package_from_control(const StrMap *fields, const char *full,
+                                     const char *arg, off_t size) {
+    const char *name = sm_get(fields, "Package");
+    const char *ver = sm_get(fields, "Version");
+    const char *arch = sm_get(fields, "Architecture");
     if (!name || !ver || !arch || !dpm_valid_pkg_name(name)) {
         fprintf(stderr, "错误: 本地包缺少有效的 control 字段: %s\n", full);
-        sm_free(&fields); dpm_rmtree(work); free(work); free(full); return NULL;
+        return NULL;
     }
     char *sysarch = get_architecture();
     if (!dpm_streq(arch, "all") && !dpm_streq(arch, sysarch)) {
         fprintf(stderr, "错误: 本地包架构 %s 与系统架构 %s 不匹配。\n", arch, sysarch);
-        free(sysarch); sm_free(&fields); dpm_rmtree(work); free(work); free(full); return NULL;
+        free(sysarch); return NULL;
     }
     free(sysarch);
     Package *p = calloc(1, sizeof(Package));
+    if (!p) return NULL;
     p->name = dpm_strdup(name);
     p->version = dpm_strdup(ver);
     p->filename = dpm_basename(dpm_endswith(arg, ".rpm") ? arg : full);
     p->sha256 = dpm_strdup("");
-    p->description = dpm_strdup(sm_get(&fields, "Description") ? sm_get(&fields, "Description") : "");
+    p->description = dpm_strdup(sm_get(fields, "Description") ? sm_get(fields, "Description") : "");
     p->repo_uri = dpm_strdup("");
-    p->predepends = dpm_strdup(sm_get(&fields, "Pre-Depends") ? sm_get(&fields, "Pre-Depends") : "");
-    p->depends = dpm_strdup(sm_get(&fields, "Depends") ? sm_get(&fields, "Depends") : "");
-    p->provides = dpm_strdup(sm_get(&fields, "Provides") ? sm_get(&fields, "Provides") : "");
-    p->recommends = dpm_strdup(sm_get(&fields, "Recommends") ? sm_get(&fields, "Recommends") : "");
-    p->conflicts = dpm_strdup(sm_get(&fields, "Conflicts") ? sm_get(&fields, "Conflicts") : "");
-    p->breaks = dpm_strdup(sm_get(&fields, "Breaks") ? sm_get(&fields, "Breaks") : "");
-    const char *section = sm_get(&fields, "Section");
-    const char *tags = sm_get(&fields, "Tag");
+    p->predepends = dpm_strdup(sm_get(fields, "Pre-Depends") ? sm_get(fields, "Pre-Depends") : "");
+    p->depends = dpm_strdup(sm_get(fields, "Depends") ? sm_get(fields, "Depends") : "");
+    p->provides = dpm_strdup(sm_get(fields, "Provides") ? sm_get(fields, "Provides") : "");
+    p->recommends = dpm_strdup(sm_get(fields, "Recommends") ? sm_get(fields, "Recommends") : "");
+    p->conflicts = dpm_strdup(sm_get(fields, "Conflicts") ? sm_get(fields, "Conflicts") : "");
+    p->breaks = dpm_strdup(sm_get(fields, "Breaks") ? sm_get(fields, "Breaks") : "");
+    const char *section = sm_get(fields, "Section");
+    const char *tags = sm_get(fields, "Tag");
     p->is_meta = (section && !strcasecmp(section, "metapackages")) || (tags && strstr(tags, "role::metapackage"));
-    struct stat st; stat(full, &st); p->size = st.st_size;
+    p->size = size;
     p->local_path = dpm_strdup(full);
-    sm_free(&fields); dpm_rmtree(work); free(work); free(full);
-    free(cdir); free(ddir);
+    return p;
+}
+
+/* 轻量解析本地包元数据：只读 control.tar，不解包 data.tar（GUI 预览专用） */
+Package *load_local_package_meta(const char *arg) {
+    if (!is_local_package(arg)) return NULL;
+    char *full;
+    if (dpm_endswith(arg, ".rpm")) {
+        char *converted = dpm_maybe_convert_local_rpm(arg);
+        if (!converted) return NULL;
+        full = converted;
+    } else if (arg[0] == '/') full = dpm_strdup(arg);
+    else {
+        char cwd[4096]; getcwd(cwd, sizeof(cwd));
+        full = dpm_path_join(cwd, arg);
+    }
+    if (!dpm_file_exists(full)) {
+        fprintf(stderr, "错误: 文件不存在: %s\n", full);
+        free(full); return NULL;
+    }
+    char *work = dpm_temp_dir("dpm-meta");
+    if (!work) { free(full); return NULL; }
+    char *control_tar = NULL;
+    if (extract_ar_control_only(full, work, &control_tar) != 0) {
+        dpm_rmtree(work); free(work); free(full); return NULL;
+    }
+    char *cdir = dpm_path_join(work, "control");
+    dpm_mkdir_p(cdir);
+    int rc = decompress_tar(control_tar, cdir);
+    free(control_tar);
+    StrMap fields; sm_init(&fields);
+    if (rc == 0) {
+        char *cf = dpm_path_join(cdir, "control");
+        char *text = dpm_read_file_text(cf);
+        free(cf);
+        if (text) {
+            StrMap parsed = parse_control_first(text);
+            for (size_t i = 0; i < parsed.count; i++)
+                sm_put(&fields, parsed.keys[i], parsed.values[i]);
+            sm_free(&parsed);
+            free(text);
+        }
+    }
+    struct stat st; stat(full, &st);
+    Package *p = package_from_control(&fields, full, arg, st.st_size);
+    sm_free(&fields); free(cdir); dpm_rmtree(work); free(work); free(full);
     return p;
 }
 

@@ -82,6 +82,19 @@ const char *sm_get(const StrMap *m, const char *key);
 bool sm_has(const StrMap *m, const char *key);
 void sm_free(StrMap *m);
 
+/* 开放寻址字符串->指针哈希表（拥有 key 副本，不拥有 val；O(1) 查询） */
+typedef struct {
+    char **keys;
+    void **vals;
+    size_t cap;              /* 2 的幂 */
+    size_t count;
+} StrPtrMap;
+
+void spm_init(StrPtrMap *m);
+void *spm_get(const StrPtrMap *m, const char *key);
+void spm_put(StrPtrMap *m, const char *key, void *val);
+void spm_free(StrPtrMap *m);
+
 /* ============================ 哈希与安全 ============================ */
 char *dpm_sha256_file(const char *path);            /* 返回小写十六进制，失败 NULL */
 char *dpm_sha256_bytes(const unsigned char *data, size_t len);
@@ -209,6 +222,7 @@ typedef struct {
     char **keys;
     InstalledPkg *vals;
     size_t count, cap;
+    StrPtrMap index;        /* name -> (void*)(索引+1)，O(1) 精确查找 */
 } InstalledMap;
 
 struct DpmPkgState {
@@ -243,6 +257,9 @@ typedef struct {
     Package *pkg_cache;     /* 加载的包索引缓存 */
     size_t pkg_cache_count;
     bool pkg_cache_loaded;
+    Package **newest_pkgs;  /* 每个包名的最新版本指针数组（去重，O(N) 构建） */
+    size_t newest_count;
+    StrPtrMap pkg_by_name;  /* 包名 -> Package*（指向最新版本） */
 } DpmCtx;
 
 extern DpmCtx g_ctx;
@@ -331,6 +348,8 @@ int extract_deb(const char *deb_path, const char *workdir, StrMap *control_field
                 char **control_dir_out, char **data_dir_out);
 bool is_local_package(const char *arg);
 Package *load_local_package(const char *arg);
+/* 只读 control.tar 的轻量元数据解析（GUI 预览用，避免解包整个 data.tar） */
+Package *load_local_package_meta(const char *arg);
 int install_dpm_package(const char *deb_path, const Package *expected);
 void remove_dpm_files(const DpmPkgState *state, bool purge);
 

@@ -55,19 +55,20 @@ void installed_map_free(InstalledMap *m) {
         free(m->vals[i].predepends); free(m->vals[i].depends); free(m->vals[i].recommends);
     }
     free(m->keys); free(m->vals);
+    spm_free(&m->index);
     m->keys = NULL; m->vals = NULL; m->count = m->cap = 0;
 }
 
 static void installed_put(InstalledMap *m, const char *name, InstalledPkg *ip) {
-    for (size_t i = 0; i < m->count; i++) {
-        if (dpm_streq(m->keys[i], name)) {
-            /* 覆盖 */
-            free(m->vals[i].version); free(m->vals[i].provides);
-            free(m->vals[i].predepends); free(m->vals[i].depends); free(m->vals[i].recommends);
-            m->vals[i] = *ip;
-            memset(ip, 0, sizeof(*ip));
-            return;
-        }
+    void *slot = spm_get(&m->index, name);
+    if (slot) {
+        /* 覆盖 */
+        size_t idx = (size_t)(uintptr_t)slot - 1;
+        free(m->vals[idx].version); free(m->vals[idx].provides);
+        free(m->vals[idx].predepends); free(m->vals[idx].depends); free(m->vals[idx].recommends);
+        m->vals[idx] = *ip;
+        memset(ip, 0, sizeof(*ip));
+        return;
     }
     if (m->count == m->cap) {
         m->cap = m->cap ? m->cap * 2 : 32;
@@ -76,15 +77,20 @@ static void installed_put(InstalledMap *m, const char *name, InstalledPkg *ip) {
     }
     m->keys[m->count] = dpm_strdup(name);
     m->vals[m->count] = *ip;
+    spm_put(&m->index, name, (void *)(uintptr_t)(m->count + 1));
     m->count++;
     memset(ip, 0, sizeof(*ip));
 }
 
 InstalledPkg *installed_get(InstalledMap *m, const char *name) {
+    if (!name || !m->count) return NULL;
+    void *slot = spm_get(&m->index, name);
+    if (slot) return &m->vals[(size_t)(uintptr_t)slot - 1];
+    /* 非精确匹配：支持通配符与 :arch 后缀，此时退化为线性扫描 */
     for (size_t i = 0; i < m->count; i++) {
         const char *colon = strchr(m->keys[i], ':');
         char *base = colon ? dpm_strndup(m->keys[i], (size_t)(colon - m->keys[i])) : NULL;
-        bool hit = dpm_streq(m->keys[i], name) || dpm_pattern_match(m->keys[i], name) ||
+        bool hit = dpm_pattern_match(m->keys[i], name) ||
                    (base && dpm_streq(base, name));
         free(base);
         if (hit) return &m->vals[i];

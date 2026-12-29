@@ -57,11 +57,11 @@ RepositorySource *read_sources(size_t *out_count) {
                 }
                 start = end + 1;
             }
-            if (pc < (int)start + 2 || !valid_uri(parts[start])) {
+            if (pc < start + 2 || !valid_uri(parts[start])) {
                 free(arch); dpm_free_strv(parts, pc); continue;
             }
             bool flat = dpm_streq(parts[start + 1], "./");
-            if (!flat && pc < (int)start + 3) { free(arch); dpm_free_strv(parts, pc); continue; }
+            if (!flat && pc < start + 3) { free(arch); dpm_free_strv(parts, pc); continue; }
             result = realloc(result, (*out_count + 1) * sizeof(RepositorySource));
             RepositorySource *s = &result[*out_count];
             memset(s, 0, sizeof(*s));

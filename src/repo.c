@@ -33,7 +33,7 @@ static bool verify_signature(const char *sig, const char *data, const StrVec *ke
     argv[argc++] = dpm_strdup(sig);
     if (!out_release) argv[argc++] = dpm_strdup(data);
     argv[argc] = NULL;
-    ProcResult r = dpm_run(argv);
+    ProcResult r = dpm_run((const char *const *)argv);
     for (size_t i = 0; i < argc; i++) free(argv[i]);
     free(argv);
     bool ok = r.exit_code == 0 && r.output && strstr(r.output, "[GNUPG:] VALIDSIG ") != NULL;

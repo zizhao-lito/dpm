@@ -1,3 +1,14 @@
+# dpm v0.4.7 — 修复 GUI 无响应与性能优化
+
+- **修复 GUI 无响应**：耗时操作全部移出 GTK 主线程，大索引下首屏、切分类、搜索、点卡片、打开本地包均不再卡顿
+  - 首次索引加载与「每包名最新版本」索引构建放到后台 `GThread`，完成后回主线程渲染，加载期间显示状态提示
+  - 新增自包含 `StrPtrMap`（FNV-1a 开放寻址哈希表，零新依赖）：`load_packages` O(N) 预计算最新版本，`installed_put` 从 O(M²) 降到 O(M)；`select_candidates`、`cmd_search`、`find_package_by_name` 一并提速，消除 `refresh_packages` 内层全表扫描的 O(N²)
+  - 已安装包列表在 GUI 启动时查询一次并缓存到 `g_app.installed`，切分类/搜索/点卡片详情直接复用，任务完成后失效重建；不再每次点击都 fork `dpkg-query`
+  - 本地 `.deb`/`.rpm` 预览新增 `load_local_package_meta()` 只解 `control.tar`，并在后台线程执行，不再在主线程解包整个 `data.tar`（含 RPM 转换）
+  - CLI 输出日志攒批插入并限制 2000 行，避免 idle 队列堆积与长任务缓冲区膨胀
+- **顺手修复的 bug**：`g_app.tasks` 加入 `task_lock` 消除竞态；`waitpid` 处理 `EINTR`；`fork` 后不再调用非 async-signal-safe 的 `setenv`（改为启动时设置 `DPM_PROGRESS`）；多任务排队不被前一个完成的任务重置进度条；索引加载完成后恢复「就绪」；打星评分后卡片平均分即时刷新；切分类清空选中态与本地包预览并作废旧的异步回调；`repo.c` 指针类型不兼容、`sources.c` 有符号比较、空源提示缺换行
+- 验证：29/29 单测通过，GUI/CLI 编译通过；6 万条合成索引（20006 个不重复包）宽泛搜索 0.27s → 0.13s；Xvfb 实测首屏秒开、切分类/搜索/点卡片/打分/本地包预览全程无卡顿；三架构 deb 校验通过
+
 # dpm v0.4.6 — RPM 转换 / 构建软件包
 
 - **RPM → DEB 转换与管理**（`src/rpm.c`，完全自包含，无 `rpm`/`rpm2cpio`/`cpio`/`ar` 外部命令依赖）：

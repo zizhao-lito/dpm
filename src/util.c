@@ -257,6 +257,71 @@ void sm_free(StrMap *m) {
     m->keys = m->values = NULL; m->count = m->cap = 0;
 }
 
+/* ============================ 字符串->指针哈希表（O(1)） ============================ */
+static size_t spm_hash(const char *s) {
+    size_t h = (size_t)14695981039346656037ULL; /* FNV-1a 64 */
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (size_t)*p;
+        h *= (size_t)1099511628211ULL;
+    }
+    return h;
+}
+
+static void spm_grow(StrPtrMap *m, size_t need) {
+    size_t ncap = m->cap ? m->cap * 2 : 16;
+    while (need * 10 >= ncap * 7) ncap *= 2;
+    char **nkeys = calloc(ncap, sizeof(char *));
+    void **nvals = calloc(ncap, sizeof(void *));
+    if (!nkeys || !nvals) { free(nkeys); free(nvals); return; }
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (!m->keys[i]) continue;
+        size_t h = spm_hash(m->keys[i]) & mask;
+        while (nkeys[h]) h = (h + 1) & mask;
+        nkeys[h] = m->keys[i];
+        nvals[h] = m->vals[i];
+    }
+    free(m->keys); free(m->vals);
+    m->keys = nkeys; m->vals = nvals; m->cap = ncap;
+}
+
+void spm_init(StrPtrMap *m) {
+    m->keys = NULL; m->vals = NULL; m->cap = m->count = 0;
+}
+
+void *spm_get(const StrPtrMap *m, const char *key) {
+    if (!key || !m->cap) return NULL;
+    size_t mask = m->cap - 1;
+    size_t h = spm_hash(key) & mask;
+    while (m->keys[h]) {
+        if (!strcmp(m->keys[h], key)) return m->vals[h];
+        h = (h + 1) & mask;
+    }
+    return NULL;
+}
+
+void spm_put(StrPtrMap *m, const char *key, void *val) {
+    if (!key) return;
+    if (!m->cap || (m->count + 1) * 10 >= m->cap * 7) spm_grow(m, m->count + 1);
+    if (!m->cap) return;
+    size_t mask = m->cap - 1;
+    size_t h = spm_hash(key) & mask;
+    while (m->keys[h]) {
+        if (!strcmp(m->keys[h], key)) { m->vals[h] = val; return; }
+        h = (h + 1) & mask;
+    }
+    m->keys[h] = dpm_strdup(key);
+    if (!m->keys[h]) return;
+    m->vals[h] = val;
+    m->count++;
+}
+
+void spm_free(StrPtrMap *m) {
+    for (size_t i = 0; i < m->cap; i++) free(m->keys[i]);
+    free(m->keys); free(m->vals);
+    m->keys = NULL; m->vals = NULL; m->cap = m->count = 0;
+}
+
 /* ============================ 哈希 ============================ */
 char *dpm_sha256_bytes(const unsigned char *data, size_t len) {
     unsigned char digest[SHA256_DIGEST_LENGTH];

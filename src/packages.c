@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static void build_newest_cache(DpmCtx *ctx);
+
 /* ============ RFC822 段落解析：返回字段映射数组 ============ */
 typedef struct { StrMap map; } Paragraph;
 
@@ -167,79 +169,78 @@ void load_packages(DpmCtx *ctx) {
     sv_free(&files);
     ctx->pkg_cache = all;
     ctx->pkg_cache_count = total;
+    build_newest_cache(ctx);
 }
 
-/* 选择最新版本 */
-static Package *select_newest(Package *arr, size_t count) {
-    Package *best = NULL;
-    for (size_t i = 0; i < count; i++) {
-        if (!best || compare_versions(arr[i].version, best->version) > 0) best = &arr[i];
+/* O(N) 构建「每包名最新版本」索引，消除 GUI/CLI 中反复出现的 O(N²) 扫描 */
+static void build_newest_cache(DpmCtx *ctx) {
+    spm_init(&ctx->pkg_by_name);
+    ctx->newest_pkgs = NULL;
+    ctx->newest_count = 0;
+    if (!ctx->pkg_cache_count) return;
+
+    size_t cap = 64;
+    Package **list = malloc(cap * sizeof(Package *));
+    if (!list) return;
+    StrPtrMap slot_of; spm_init(&slot_of);
+    for (size_t i = 0; i < ctx->pkg_cache_count; i++) {
+        Package *p = &ctx->pkg_cache[i];
+        void *slot = spm_get(&slot_of, p->name);
+        if (slot) {
+            size_t k = (size_t)(uintptr_t)slot - 1;
+            if (compare_versions(p->version, list[k]->version) > 0) list[k] = p;
+        } else {
+            if (ctx->newest_count == cap) {
+                cap *= 2;
+                Package **tmp = realloc(list, cap * sizeof(Package *));
+                if (!tmp) break;
+                list = tmp;
+            }
+            spm_put(&slot_of, p->name, (void *)(uintptr_t)(ctx->newest_count + 1));
+            list[ctx->newest_count++] = p;
+        }
     }
-    return best;
+    spm_free(&slot_of);
+    for (size_t i = 0; i < ctx->newest_count; i++)
+        spm_put(&ctx->pkg_by_name, list[i]->name, list[i]);
+    ctx->newest_pkgs = list;
 }
 
-/* 按包名分组，每名取最新版本，返回新的数组（拷贝） */
+/* 按包名分组，每名取最新版本，返回新的数组（深拷贝，避免 double free） */
 Package *select_candidates(const char *pattern, size_t *out_count) {
     load_packages(&g_ctx);
-    /* 收集所有名字匹配的版本 */
-    size_t cap = 8, n = 0;
-    char **names = calloc(cap, sizeof(char *));
-    for (size_t i = 0; i < g_ctx.pkg_cache_count; i++) {
-        if (!dpm_pattern_match(g_ctx.pkg_cache[i].name, pattern)) continue;
-        bool found = false;
-        for (size_t k = 0; k < n; k++) if (dpm_streq(names[k], g_ctx.pkg_cache[i].name)) { found = true; break; }
-        if (!found) {
-            if (n == cap) { cap *= 2; names = realloc(names, cap * sizeof(char *)); }
-            names[n++] = g_ctx.pkg_cache[i].name;
-        }
-    }
-    Package *result = calloc(n ? n : 1, sizeof(Package));
+    Package *result = calloc(g_ctx.newest_count ? g_ctx.newest_count : 1, sizeof(Package));
+    if (!result) { *out_count = 0; return NULL; }
     size_t rc = 0;
-    for (size_t k = 0; k < n; k++) {
-        /* 找该名字所有版本 */
-        size_t vcap = 8, vn = 0;
-        Package *versions = calloc(vcap, sizeof(Package));
-        for (size_t i = 0; i < g_ctx.pkg_cache_count; i++) {
-            if (dpm_streq(g_ctx.pkg_cache[i].name, names[k])) {
-                if (vn == vcap) { vcap *= 2; versions = realloc(versions, vcap * sizeof(Package)); }
-                versions[vn++] = g_ctx.pkg_cache[i];
-            }
-        }
-        Package *best = select_newest(versions, vn);
-        if (best) {
-            /* 深拷贝 best 到 result（ Packages 是指针，浅拷贝结构体，字符串指针共享，free 时需谨慎）
-               为避免 double free，这里做字符串深拷贝 */
-            Package *dst = &result[rc++];
-            memset(dst, 0, sizeof(*dst));
-            dst->name = dpm_strdup(best->name);
-            dst->version = dpm_strdup(best->version);
-            dst->filename = dpm_strdup(best->filename);
-            dst->sha256 = dpm_strdup(best->sha256);
-            dst->description = dpm_strdup(best->description);
-            dst->repo_uri = dpm_strdup(best->repo_uri);
-            dst->section = dpm_strdup(best->section ? best->section : "");
-            dst->predepends = dpm_strdup(best->predepends);
-            dst->depends = dpm_strdup(best->depends);
-            dst->provides = dpm_strdup(best->provides);
-            dst->recommends = dpm_strdup(best->recommends);
-            dst->conflicts = dpm_strdup(best->conflicts);
-            dst->breaks = dpm_strdup(best->breaks);
-            dst->is_meta = best->is_meta;
-            dst->size = best->size;
-            dst->local_path = dpm_strdup(best->local_path);
-        }
-        free(versions);
+    for (size_t i = 0; i < g_ctx.newest_count; i++) {
+        Package *best = g_ctx.newest_pkgs[i];
+        if (!dpm_pattern_match(best->name, pattern)) continue;
+        Package *dst = &result[rc++];
+        memset(dst, 0, sizeof(*dst));
+        dst->name = dpm_strdup(best->name);
+        dst->version = dpm_strdup(best->version);
+        dst->filename = dpm_strdup(best->filename);
+        dst->sha256 = dpm_strdup(best->sha256);
+        dst->description = dpm_strdup(best->description);
+        dst->repo_uri = dpm_strdup(best->repo_uri);
+        dst->section = dpm_strdup(best->section ? best->section : "");
+        dst->predepends = dpm_strdup(best->predepends);
+        dst->depends = dpm_strdup(best->depends);
+        dst->provides = dpm_strdup(best->provides);
+        dst->recommends = dpm_strdup(best->recommends);
+        dst->conflicts = dpm_strdup(best->conflicts);
+        dst->breaks = dpm_strdup(best->breaks);
+        dst->is_meta = best->is_meta;
+        dst->size = best->size;
+        dst->local_path = dpm_strdup(best->local_path);
     }
-    free(names);
     *out_count = rc;
     return result;
 }
 
 Package *find_package_by_name(const char *name) {
     load_packages(&g_ctx);
-    for (size_t i = 0; i < g_ctx.pkg_cache_count; i++)
-        if (dpm_streq(g_ctx.pkg_cache[i].name, name)) return &g_ctx.pkg_cache[i];
-    return NULL;
+    return spm_get(&g_ctx.pkg_by_name, name);
 }
 
 /* ============ 下载 ============ */
@@ -358,22 +359,14 @@ int cmd_search(const char *term) {
     Hit *hits = NULL;
     size_t hc = 0, hcap = 8;
     hits = calloc(hcap, sizeof(Hit));
-    for (size_t i = 0; i < g_ctx.pkg_cache_count; i++) {
-        Package *p = &g_ctx.pkg_cache[i];
+    for (size_t i = 0; i < g_ctx.newest_count; i++) {
+        Package *p = g_ctx.newest_pkgs[i];
         bool nmatch = dpm_has_wildcard(term) ? dpm_pattern_match(p->name, term)
                                               : (strcasestr(p->name, term) != NULL);
         bool dmatch = p->description && strcasestr(p->description, term);
         if (!nmatch && !dmatch) continue;
-        bool seen = false;
-        for (size_t k = 0; k < hc; k++) if (dpm_streq(hits[k].name, p->name)) { seen = true; break; }
-        if (seen) continue;
-        Package *best = p;
-        for (size_t j = i + 1; j < g_ctx.pkg_cache_count; j++) {
-            if (dpm_streq(g_ctx.pkg_cache[j].name, p->name) &&
-                compare_versions(g_ctx.pkg_cache[j].version, best->version) > 0) best = &g_ctx.pkg_cache[j];
-        }
         if (hc == hcap) { hcap *= 2; hits = realloc(hits, hcap * sizeof(Hit)); }
-        hits[hc].name = best->name; hits[hc].pkg = best; hc++;
+        hits[hc].name = p->name; hits[hc].pkg = p; hc++;
         if (hc >= 200) break;
     }
     /* 按名字排序 */

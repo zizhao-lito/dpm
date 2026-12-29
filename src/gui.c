@@ -12,6 +12,7 @@
 #include "ratings.h"
 #include <gtk/gtk.h>
 #include <ctype.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -20,6 +21,7 @@
 /* 前向声明 */
 static void refresh_packages(const char *filter);
 static void refresh_sources(void);
+static gboolean index_loaded_idle(gpointer data);
 
 /* ============ 任务模型 ============ */
 typedef enum { TASK_WAITING = 0, TASK_RUNNING, TASK_DONE, TASK_FAILED } TaskStatus;
@@ -81,6 +83,10 @@ typedef struct {
     GPtrArray *tasks;
     GMutex task_lock;
     gboolean worker_busy;
+    InstalledMap installed;      /* 已安装包缓存，避免每次刷新/点击都 fork dpkg-query */
+    gboolean installed_valid;
+    gboolean loading;            /* 后台线程正在加载包索引 */
+    guint local_gen;             /* 本地包异步解析代号，防旧结果覆盖新选择 */
 } GuiApp;
 
 static GuiApp g_app;
@@ -172,6 +178,14 @@ static gboolean use_store_skin(int argc, char **argv) {
 /* ============ 日志 ============ */
 static void append_log(const char *text) {
     if (!g_app.log_buffer) return;
+    /* 限制日志行数，避免长时间安装把 GtkTextBuffer 撑爆导致界面越来越卡 */
+    GtkTextIter first, last;
+    gtk_text_buffer_get_bounds(g_app.log_buffer, &first, &last);
+    if (gtk_text_iter_get_line(&last) > 2000) {
+        GtkTextIter cut = first;
+        if (gtk_text_iter_forward_lines(&cut, 200))
+            gtk_text_buffer_delete(g_app.log_buffer, &first, &cut);
+    }
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(g_app.log_buffer, &end);
     gtk_text_buffer_insert(g_app.log_buffer, &end, text, -1);
@@ -183,15 +197,30 @@ static void append_log(const char *text) {
     gtk_text_buffer_move_mark(g_app.log_buffer, mark, &end);
     gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(g_app.log_view), mark, 0.0, TRUE, 0.0, 1.0);
 }
-static gboolean append_log_idle(gpointer data) {
-    char *text = data;
-    append_log(text);
-    g_free(text);
+/* 后台日志攒批：一次 read 循环 / 多行输出合并为一次主线程插入，避免 idle 风暴 */
+static GString *g_log_pending = NULL;
+static guint g_log_flush_id = 0;
+
+static gboolean flush_log_idle(gpointer data) {
+    (void)data;
+    g_log_flush_id = 0;
+    if (g_log_pending && g_log_pending->len > 0) {
+        append_log(g_log_pending->str);
+        g_string_truncate(g_log_pending, 0);
+    }
     return G_SOURCE_REMOVE;
 }
+
 static void append_log_async(const char *text) {
-    if (!text) return;
-    g_idle_add(append_log_idle, g_strdup(text));
+    if (!text || !*text) return;
+    if (!g_log_pending) g_log_pending = g_string_new(NULL);
+    g_string_append(g_log_pending, text);
+    if (g_log_pending->len >= 32768) {
+        if (g_log_flush_id) { g_source_remove(g_log_flush_id); g_log_flush_id = 0; }
+        flush_log_idle(NULL);
+        return;
+    }
+    if (!g_log_flush_id) g_log_flush_id = g_idle_add(flush_log_idle, NULL);
 }
 static void status_msg(const char *msg) {
     gtk_statusbar_pop(GTK_STATUSBAR(g_app.statusbar), g_app.status_ctx);
@@ -260,14 +289,23 @@ static gboolean task_finish_idle(gpointer data) {
     gchar *line = g_strdup_printf("\n── %s：%s ──\n", t->desc, t->status == TASK_DONE ? "完成" : "失败");
     append_log(line);
     g_free(line);
-    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(g_app.progress_bar), 0.0);
-    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(g_app.progress_bar), "就绪");
     if (t->status == TASK_DONE && t->refresh_after) {
+        g_app.installed_valid = FALSE;  /* 包状态可能已变化，强制下次重建缓存 */
         const char *text = gtk_entry_get_text(GTK_ENTRY(g_app.search_entry));
         refresh_packages(text && *text ? text : NULL);
         status_msg("包列表已自动更新");
     } else {
         status_msg("就绪");
+    }
+    /* 队列里还有任务时不要重置全局进度条 */
+    gboolean any_active = FALSE;
+    for (guint i = 0; i < g_app.tasks->len; i++) {
+        GuiTask *c = g_ptr_array_index(g_app.tasks, i);
+        if (c->status == TASK_RUNNING || c->status == TASK_WAITING) { any_active = TRUE; break; }
+    }
+    if (!any_active) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(g_app.progress_bar), 0.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(g_app.progress_bar), "就绪");
     }
     return G_SOURCE_REMOVE;
 }
@@ -310,7 +348,7 @@ static gpointer task_worker(gpointer data) {
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]);
-        setenv("DPM_PROGRESS", "1", 1);
+        /* DPM_PROGRESS 已在 GUI 启动时设好；fork 后只调用 async-signal-safe 函数 */
         execv(t->argv[0], t->argv);
         _exit(127);
     }
@@ -332,7 +370,7 @@ static gpointer task_worker(gpointer data) {
     if (linelen) { line[linelen] = '\0'; feed_output_line(t, line); }
     close(pipefd[0]);
     int st = 0;
-    waitpid(pid, &st, 0);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     t->status = (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? TASK_DONE : TASK_FAILED;
     g_idle_add(task_finish_idle, t);
 
@@ -372,8 +410,8 @@ static void task_enqueue(const char *desc, char **argv, int argc, gboolean refre
     gtk_widget_show_all(t->row);
     gtk_box_pack_start(GTK_BOX(g_app.task_list), t->row, FALSE, FALSE, 0);
 
-    g_ptr_array_add(g_app.tasks, t);
     g_mutex_lock(&g_app.task_lock);
+    g_ptr_array_add(g_app.tasks, t);
     if (!g_app.worker_busy) {
         g_app.worker_busy = TRUE;
         gtk_spinner_start(GTK_SPINNER(t->spinner));
@@ -435,6 +473,24 @@ static void on_rate_clicked(GtkButton *btn, gpointer data) {
     int stars = GPOINTER_TO_INT(data);
     if (ratings_set(g_app.detail_pkg, stars)) {
         update_rating_ui(g_app.detail_pkg);
+        /* 同步刷新当前卡片上的平均分 */
+        GList *children = gtk_container_get_children(GTK_CONTAINER(g_app.flow));
+        for (GList *l = children; l; l = l->next) {
+            GtkWidget *child = l->data;
+            GtkWidget *card = GTK_IS_BIN(child) ? gtk_bin_get_child(GTK_BIN(child)) : child;
+            const char *cname = g_object_get_data(G_OBJECT(card), "pkg-name");
+            if (!cname || strcmp(cname, g_app.detail_pkg)) continue;
+            GtkWidget *rl = g_object_get_data(G_OBJECT(card), "rate-widget");
+            if (rl) {
+                double a; int c, u;
+                ratings_get(g_app.detail_pkg, &a, &c, &u);
+                gchar *txt = c > 0 ? g_strdup_printf("★ %.1f", a) : g_strdup("");
+                gtk_label_set_text(GTK_LABEL(rl), txt);
+                g_free(txt);
+            }
+            break;
+        }
+        g_list_free(children);
         gchar *msg = g_strdup_printf("已为 %s 打分：%d 星", g_app.detail_pkg, stars);
         status_msg(msg);
         g_free(msg);
@@ -477,22 +533,32 @@ static void show_detail_panel(const Package *p, const char *status, gboolean is_
     gtk_widget_set_visible(g_app.detail_panel, TRUE);
 }
 
-/* 打开本地 deb：解析元数据并在详情面板展示 */
-static void open_local_package(const char *path) {
-    Package *p = load_local_package(path);
-    if (!p) {
-        gchar *msg = g_strdup_printf("无法解析本地包：%s", path);
-        status_msg(msg);
-        g_free(msg);
-        return;
-    }
-    if (g_app.local_pkg) {
-        Package *old = g_app.local_pkg;
-        g_free(old->name); g_free(old->version); g_free(old->filename); g_free(old->sha256);
-        g_free(old->description); g_free(old->repo_uri); g_free(old->predepends); g_free(old->depends);
-        g_free(old->provides); g_free(old->recommends); g_free(old->conflicts); g_free(old->breaks);
-        g_free(old->local_path); free(old);
-    }
+/* 打开本地 deb：后台解析元数据（只读 control.tar），避免主线程解包大文件卡死 */
+typedef struct {
+    char *path;
+    guint gen;
+    Package *pkg;
+} LocalLoadData;
+
+static void free_package_fields(Package *p) {
+    if (!p) return;
+    free(p->name); free(p->version); free(p->filename); free(p->sha256);
+    free(p->description); free(p->repo_uri); free(p->predepends); free(p->depends);
+    free(p->provides); free(p->recommends); free(p->conflicts); free(p->breaks);
+    free(p->local_path); free(p);
+}
+
+static void local_load_free(gpointer data) {
+    LocalLoadData *d = data;
+    if (!d) return;
+    g_free(d->path);
+    free_package_fields(d->pkg);
+    g_free(d);
+}
+
+static void show_local_package(Package *p, const char *path) {
+    (void)path;
+    free_package_fields(g_app.local_pkg);
     g_app.local_pkg = p;
     /* 切到“全部软件”页确保详情可见 */
     g_free(g_app.category); g_app.category = g_strdup("software");
@@ -503,25 +569,60 @@ static void open_local_package(const char *path) {
     g_free(msg);
 }
 
+static gboolean local_loaded_idle(gpointer data) {
+    LocalLoadData *d = data;
+    if (d->gen == g_app.local_gen && d->pkg) {
+        show_local_package(d->pkg, d->path);
+        d->pkg = NULL;  /* 所有权已转给 g_app.local_pkg */
+    } else {
+        gchar *msg = g_strdup_printf("无法解析本地包：%s", d->path);
+        status_msg(msg);
+        g_free(msg);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer local_load_thread(gpointer data) {
+    LocalLoadData *d = data;
+    d->pkg = load_local_package_meta(d->path);
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, local_loaded_idle, d, local_load_free);
+    return NULL;
+}
+
+static void open_local_package(const char *path) {
+    LocalLoadData *d = g_new0(LocalLoadData, 1);
+    d->path = g_strdup(path);
+    d->gen = ++g_app.local_gen;
+    GThread *th = g_thread_new("dpm-local-meta", local_load_thread, d);
+    if (th) g_thread_unref(th);
+    gchar *msg = g_strdup_printf("正在解析本地包：%s", path);
+    status_msg(msg);
+    g_free(msg);
+}
+
+/* 已安装包缓存：只在首次或任务完成后重新查询 dpkg */
+static void ensure_installed(void) {
+    if (g_app.installed_valid) return;
+    installed_map_free(&g_app.installed);
+    get_installed(&g_app.installed);
+    g_app.installed_valid = TRUE;
+}
+
 /* ============ 软件包卡片 ============ */
 static void on_card_clicked(GtkButton *btn, gpointer data) {
     (void)data;
+    if (g_app.loading) return;
     const char *name = g_object_get_data(G_OBJECT(btn), "pkg-name");
     if (!name) return;
     g_free(g_app.selected_pkg);
     g_app.selected_pkg = g_strdup(name);
-    /* 从缓存找到完整元数据填充详情 */
-    for (size_t i = 0; i < g_ctx.pkg_cache_count; i++) {
-        Package *p = &g_ctx.pkg_cache[i];
-        if (!dpm_streq(p->name, name)) continue;
-        InstalledMap installed; get_installed(&installed);
-        InstalledPkg *ip = installed_get(&installed, p->name);
-        const char *st = "未安装";
-        if (ip) st = compare_versions(ip->version, p->version) >= 0 ? "已安装" : "可升级";
-        show_detail_panel(p, st, FALSE);
-        installed_map_free(&installed);
-        break;
-    }
+    Package *p = spm_get(&g_ctx.pkg_by_name, name);
+    if (!p) return;
+    ensure_installed();
+    InstalledPkg *ip = installed_get(&g_app.installed, p->name);
+    const char *st = "未安装";
+    if (ip) st = compare_versions(ip->version, p->version) >= 0 ? "已安装" : "可升级";
+    show_detail_panel(p, st, FALSE);
 }
 
 static GtkWidget *make_card(const char *name, const char *ver, const char *desc, const char *status) {
@@ -563,16 +664,15 @@ static GtkWidget *make_card(const char *name, const char *ver, const char *desc,
     else gtk_style_context_add_class(bc, "badge-none");
     GtkWidget *badge_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(GTK_BOX(badge_box), badge, FALSE, FALSE, 0);
-    /* 卡片上显示平均分（若有） */
+    /* 卡片上显示平均分（若有）；始终预留标签，打分后可即时刷新 */
     double avg; int cnt, usr;
     ratings_get(name, &avg, &cnt, &usr);
-    if (cnt > 0) {
-        gchar *rt = g_strdup_printf("★ %.1f", avg);
-        GtkWidget *rate_l = gtk_label_new(rt);
-        gtk_style_context_add_class(gtk_widget_get_style_context(rate_l), "card-rating");
-        gtk_box_pack_end(GTK_BOX(badge_box), rate_l, FALSE, FALSE, 0);
-        g_free(rt);
-    }
+    gchar *rt = cnt > 0 ? g_strdup_printf("★ %.1f", avg) : g_strdup("");
+    GtkWidget *rate_l = gtk_label_new(rt);
+    gtk_style_context_add_class(gtk_widget_get_style_context(rate_l), "card-rating");
+    gtk_box_pack_end(GTK_BOX(badge_box), rate_l, FALSE, FALSE, 0);
+    g_object_set_data(G_OBJECT(card), "rate-widget", rate_l);
+    g_free(rt);
     gtk_box_pack_start(GTK_BOX(inner), badge_box, FALSE, FALSE, 2);
 
     g_object_set_data_full(G_OBJECT(card), "pkg-name", g_strdup(name), g_free);
@@ -643,7 +743,36 @@ static gboolean is_recommended(const char *name) {
     return in_list(name, RECOMMENDED);
 }
 
+/* 首次索引加载放到后台线程，完成回调再回主线程渲染，避免启动即冻窗 */
+static gpointer load_index_thread(gpointer data) {
+    (void)data;
+    load_packages(&g_ctx);
+    g_idle_add(index_loaded_idle, NULL);
+    return NULL;
+}
+
+static gboolean index_loaded_idle(gpointer data) {
+    (void)data;
+    g_app.loading = FALSE;
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(g_app.progress_bar), "就绪");
+    const char *text = gtk_entry_get_text(GTK_ENTRY(g_app.search_entry));
+    refresh_packages(text && *text ? text : NULL);
+    status_msg("软件包索引已加载");
+    return G_SOURCE_REMOVE;
+}
+
 static void refresh_packages(const char *filter) {
+    if (!g_ctx.pkg_cache_loaded) {
+        if (!g_app.loading) {
+            g_app.loading = TRUE;
+            g_app.installed_valid = FALSE;
+            status_msg("正在后台加载软件包索引，请稍候…");
+            gtk_progress_bar_set_text(GTK_PROGRESS_BAR(g_app.progress_bar), "正在加载索引…");
+            GThread *th = g_thread_new("dpm-index", load_index_thread, NULL);
+            if (th) g_thread_unref(th);
+        }
+        return;
+    }
     /* category 决定当前视图：home=推荐，cat:xxx=某分类，其余为 all/页面过滤 */
     gboolean is_home = g_app.category && !strcmp(g_app.category, "home");
     const char *sel_key = "all";
@@ -654,25 +783,19 @@ static void refresh_packages(const char *filter) {
         gtk_widget_destroy(GTK_WIDGET(l->data));
     g_list_free(children);
 
-    load_packages(&g_ctx);
-    InstalledMap installed;
-    get_installed(&installed);
+    ensure_installed();
+    /* 直接迭代 O(N) 预计算的「每包名最新版本」，消除 O(N²) 内层扫描 */
     int shown = 0;
-    for (size_t i = 0; i < g_ctx.pkg_cache_count && shown < 80; i++) {
-        Package *p = &g_ctx.pkg_cache[i];
+    for (size_t i = 0; i < g_ctx.newest_count && shown < 80; i++) {
+        Package *p = g_ctx.newest_pkgs[i];
         if (filter && *filter) {
             if (!strcasestr(p->name, filter) && !(p->description && strcasestr(p->description, filter))) continue;
         }
         /* 首页只显示推荐白名单；搜索时忽略白名单以便搜到任意包 */
         if (is_home && !(filter && *filter) && !is_recommended(p->name)) continue;
         if (strcmp(sel_key, "all") && strcmp(section_group(p->section), sel_key)) continue;
-        bool newest = true;
-        for (size_t j = 0; j < g_ctx.pkg_cache_count; j++)
-            if (dpm_streq(g_ctx.pkg_cache[j].name, p->name) &&
-                compare_versions(g_ctx.pkg_cache[j].version, p->version) > 0) { newest = false; break; }
-        if (!newest) continue;
 
-        InstalledPkg *ip = installed_get(&installed, p->name);
+        InstalledPkg *ip = installed_get(&g_app.installed, p->name);
         bool is_installed = (ip != NULL);
         bool is_upgradable = ip && compare_versions(ip->version, p->version) < 0;
         if (g_app.category && !strcmp(g_app.category, "installed") && !is_installed) continue;
@@ -689,7 +812,6 @@ static void refresh_packages(const char *filter) {
         g_free(shortdesc);
         shown++;
     }
-    installed_map_free(&installed);
     const char *view_label = "全部软件";
     if (is_home) view_label = "首页推荐";
     else {
@@ -700,7 +822,7 @@ static void refresh_packages(const char *filter) {
             else if (g_app.category && !strcmp(g_app.category, "upgradable")) view_label = "可升级";
         }
     }
-    gchar *msg = g_strdup_printf("%s：显示 %d 个软件包（索引共 %zu 个）", view_label, shown, g_ctx.pkg_cache_count);
+    gchar *msg = g_strdup_printf("%s：显示 %d 个软件包（共 %zu 个不重复包）", view_label, shown, g_ctx.newest_count);
     status_msg(msg);
     g_free(msg);
 
@@ -828,7 +950,7 @@ static void refresh_sources(void) {
     size_t sc;
     RepositorySource *sources = read_sources(&sc);
     if (sc == 0)
-        sv_push(&lines, "（未配置软件源 — 点击「初始化源」自动配置）");
+        sv_push(&lines, "（未配置软件源 — 点击「初始化源」自动配置）\n");
     for (size_t i = 0; i < sc; i++) {
         char *line;
         if (sources[i].is_flat)
@@ -1057,8 +1179,12 @@ static void on_nav_activated(GtkListBox *box, GtkListBoxRow *row, gpointer d) {
     } else {
         g_free(g_app.category);
         g_app.category = g_strdup(page);  /* home | software | installed | upgradable | cat:xxx */
-        /* 切分类/首页时清空搜索框，避免上一页的关键字干扰 */
+        /* 切分类/首页时清空搜索与选中态，避免上一页的关键字/详情干扰 */
         gtk_entry_set_text(GTK_ENTRY(g_app.search_entry), "");
+        g_free(g_app.selected_pkg); g_app.selected_pkg = NULL;
+        free_package_fields(g_app.local_pkg); g_app.local_pkg = NULL;
+        g_app.local_gen++;  /* 作废仍在后台解析的本地包回调 */
+        gtk_widget_set_visible(g_app.detail_panel, FALSE);
         gtk_stack_set_visible_child_name(GTK_STACK(g_app.stack), "software");
         refresh_packages(NULL);
     }
@@ -1091,6 +1217,9 @@ static GtkWidget *make_nav_row(const char *label, const char *icon, const char *
 
 static void on_destroy(GtkWidget *w, gpointer d) {
     (void)w; (void)d;
+    if (g_log_flush_id) { g_source_remove(g_log_flush_id); g_log_flush_id = 0; }
+    if (g_log_pending) { g_string_free(g_log_pending, TRUE); g_log_pending = NULL; }
+    installed_map_free(&g_app.installed);
     gtk_main_quit();
 }
 
@@ -1106,6 +1235,7 @@ static char *find_deb_arg(int argc, char **argv) {
 
 int dpm_gui_main(int argc, char **argv) {
     gtk_init(&argc, &argv);
+    setenv("DPM_PROGRESS", "1", 1);  /* 子进程继承，fork 后无需再调用 setenv */
     memset(&g_app, 0, sizeof(g_app));
     g_mutex_init(&g_app.task_lock);
     g_app.tasks = g_ptr_array_new();
